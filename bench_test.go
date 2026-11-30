@@ -5,6 +5,7 @@
 package mux
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -77,5 +78,31 @@ func BenchmarkManyPathVariables(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		router.ServeHTTP(nil, matchingRequest)
 		router.ServeHTTP(recorder, notMatchingRequest)
+	}
+}
+
+func BenchmarkMuxManyRoutes(b *testing.B) {
+	const n = 2000
+	router := new(Router)
+	handler := func(w http.ResponseWriter, r *http.Request) {}
+	for i := 0; i < n; i++ {
+		router.HandleFunc(fmt.Sprintf("/tenant%d/api/{id}", i), handler)
+	}
+
+	for _, pos := range []struct {
+		name string
+		i    int
+	}{
+		{"First", 0},
+		{"Middle", n / 2},
+		{"Last", n - 1},
+	} {
+		request, _ := http.NewRequest("GET", fmt.Sprintf("/tenant%d/api/1", pos.i), nil)
+		b.Run(pos.name, func(b *testing.B) {
+			var match RouteMatch
+			for i := 0; i < b.N; i++ {
+				router.Match(request, &match)
+			}
+		})
 	}
 }

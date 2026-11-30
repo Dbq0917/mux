@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -73,6 +75,12 @@ type Router struct {
 
 	// Slice of middlewares to be called after a match is found
 	middlewares []middleware
+
+	// Dispatch table used to skip routes whose path matcher cannot match
+	// the request path. Built lazily on the first Match and rebuilt when
+	// routes are appended. The read path is lock-free.
+	dispatch   atomic.Pointer[routeDispatch]
+	dispatchMu sync.Mutex
 
 	// configuration shared with `Route`
 	routeConf
@@ -149,16 +157,12 @@ func copyRouteRegexp(r *routeRegexp) *routeRegexp {
 // (eg: not found) has a registered handler, the handler is assigned to the Handler
 // field of the match argument.
 func (r *Router) Match(req *http.Request, match *RouteMatch) bool {
-	for _, route := range r.routes {
-		if route.Match(req, match) {
-			// Build middleware chain if no error was found
-			if match.MatchErr == nil {
-				for i := len(r.middlewares) - 1; i >= 0; i-- {
-					match.Handler = r.middlewares[i].Middleware(match.Handler)
-				}
-			}
+	if d := r.getDispatch(); d != nil && match.MatchErr == nil {
+		if r.matchWithDispatch(d, req, match) {
 			return true
 		}
+	} else if r.matchRoutes(r.routes, req, match) {
+		return true
 	}
 
 	if match.MatchErr == ErrMethodMismatch {
@@ -179,6 +183,75 @@ func (r *Router) Match(req *http.Request, match *RouteMatch) bool {
 
 	match.MatchErr = ErrNotFound
 	return false
+}
+
+// matchRoutes tests the given routes in order against the request.
+func (r *Router) matchRoutes(routes []*Route, req *http.Request, match *RouteMatch) bool {
+	for _, route := range routes {
+		if route.Match(req, match) {
+			r.applyMiddlewares(match)
+			return true
+		}
+	}
+	return false
+}
+
+// matchWithDispatch tests only the routes the dispatch table selects for
+// the request path, in registration order.
+func (r *Router) matchWithDispatch(d *routeDispatch, req *http.Request, match *RouteMatch) bool {
+	candidates := d.get(req.URL.Path)
+	for ci, i := range candidates {
+		if r.routes[i].Match(req, match) {
+			r.applyMiddlewares(match)
+			return true
+		}
+		if match.MatchErr == ErrNotFound {
+			// A failing route clears ErrNotFound from the match as a side
+			// effect, so routes filtered out by the dispatch table must
+			// still be tested. Fall back to the full route list, skipping
+			// the candidates already tested.
+			k := 0
+			for j := range r.routes {
+				for k <= ci && candidates[k] < j {
+					k++
+				}
+				if k <= ci && candidates[k] == j {
+					continue
+				}
+				if r.routes[j].Match(req, match) {
+					r.applyMiddlewares(match)
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// applyMiddlewares builds the middleware chain if no error was found.
+func (r *Router) applyMiddlewares(match *RouteMatch) {
+	if match.MatchErr == nil {
+		for i := len(r.middlewares) - 1; i >= 0; i-- {
+			match.Handler = r.middlewares[i].Middleware(match.Handler)
+		}
+	}
+}
+
+// getDispatch returns the dispatch table for the current routes, building
+// or rebuilding it if necessary.
+func (r *Router) getDispatch() *routeDispatch {
+	if d := r.dispatch.Load(); d != nil && d.count == len(r.routes) {
+		return d
+	}
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+	if d := r.dispatch.Load(); d != nil && d.count == len(r.routes) {
+		return d
+	}
+	d := buildRouteDispatch(r.routes)
+	r.dispatch.Store(d)
+	return d
 }
 
 // ServeHTTP dispatches the handler registered in the matched route.

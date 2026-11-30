@@ -2201,6 +2201,60 @@ func TestMultipleDefinitionOfSamePathWithDifferentQueries(t *testing.T) {
 	}
 }
 
+func TestManyRoutesMatch(t *testing.T) {
+	const n = 2000
+	emptyHandler := func(w http.ResponseWriter, r *http.Request) {}
+
+	r := NewRouter()
+	for i := 0; i < n; i++ {
+		r.HandleFunc(fmt.Sprintf("/tenant%d/api/{id}", i), emptyHandler).Methods("GET")
+	}
+
+	// Every route must still match, first and last included, with its vars.
+	for _, i := range []int{0, 1, n / 2, n - 2, n - 1} {
+		req, _ := http.NewRequest("GET", fmt.Sprintf("http://localhost/tenant%d/api/%d", i, i), nil)
+		match := new(RouteMatch)
+		if !r.Match(req, match) {
+			t.Fatalf("route %d should have matched", i)
+		}
+		if match.Vars["id"] != fmt.Sprintf("%d", i) {
+			t.Errorf("route %d: expected var id=%d, got %q", i, i, match.Vars["id"])
+		}
+		tpl, err := match.Route.GetPathTemplate()
+		if err != nil || tpl != fmt.Sprintf("/tenant%d/api/{id}", i) {
+			t.Errorf("route %d: matched wrong route %q", i, tpl)
+		}
+	}
+
+	// A path registered by no route must not match.
+	req, _ := http.NewRequest("GET", "http://localhost/tenant/api/1", nil)
+	match := new(RouteMatch)
+	if r.Match(req, match) {
+		t.Error("should not have matched any route")
+	}
+	if match.MatchErr != ErrNotFound {
+		t.Errorf("expected ErrNotFound, got %v", match.MatchErr)
+	}
+
+	// A known path with the wrong method must report ErrMethodMismatch.
+	req, _ = http.NewRequest("POST", fmt.Sprintf("http://localhost/tenant%d/api/1", n-1), nil)
+	match = new(RouteMatch)
+	if r.Match(req, match) {
+		t.Error("should not have matched route for methods")
+	}
+	if match.MatchErr != ErrMethodMismatch {
+		t.Errorf("expected ErrMethodMismatch, got %v", match.MatchErr)
+	}
+
+	// Routes registered after the first match must still be found.
+	r.HandleFunc(fmt.Sprintf("/tenant%d/api/{id}", n), emptyHandler)
+	req, _ = http.NewRequest("GET", fmt.Sprintf("http://localhost/tenant%d/api/1", n), nil)
+	match = new(RouteMatch)
+	if !r.Match(req, match) {
+		t.Error("route registered after the first match should have matched")
+	}
+}
+
 func TestErrMatchNotFound(t *testing.T) {
 	emptyHandler := func(w http.ResponseWriter, r *http.Request) {}
 
