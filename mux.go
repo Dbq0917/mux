@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sync"
 )
 
 var (
@@ -30,7 +31,10 @@ var (
 
 // NewRouter returns a new router instance.
 func NewRouter() *Router {
-	return &Router{namedRoutes: make(map[string]*Route)}
+	return &Router{
+		namedRoutes:   make(map[string]*Route),
+		namedRoutesMu: &sync.RWMutex{},
+	}
 }
 
 // Router registers routes to be matched and dispatches a handler.
@@ -65,6 +69,11 @@ type Router struct {
 
 	// Routes by name for URL building.
 	namedRoutes map[string]*Route
+
+	// namedRoutesMu guards namedRoutes while route registration and named
+	// route lookups run concurrently. It is shared with every route and
+	// subrouter created from this router.
+	namedRoutesMu *sync.RWMutex
 
 	// If true, do not clear the request context after handling the request.
 	//
@@ -230,12 +239,20 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 // Get returns a route registered with the given name.
 func (r *Router) Get(name string) *Route {
+	if r.namedRoutesMu != nil {
+		r.namedRoutesMu.RLock()
+		defer r.namedRoutesMu.RUnlock()
+	}
 	return r.namedRoutes[name]
 }
 
 // GetRoute returns a route registered with the given name. This method
 // was renamed to Get() and remains here for backwards compatibility.
 func (r *Router) GetRoute(name string) *Route {
+	if r.namedRoutesMu != nil {
+		r.namedRoutesMu.RLock()
+		defer r.namedRoutesMu.RUnlock()
+	}
 	return r.namedRoutes[name]
 }
 
@@ -312,8 +329,16 @@ func (r *Router) UseEncodedPath() *Router {
 
 // NewRoute registers an empty route.
 func (r *Router) NewRoute() *Route {
+	if r.namedRoutesMu != nil {
+		r.namedRoutesMu.Lock()
+		defer r.namedRoutesMu.Unlock()
+	}
 	// initialize a route with a copy of the parent router's configuration
-	route := &Route{routeConf: copyRouteConf(r.routeConf), namedRoutes: r.namedRoutes}
+	route := &Route{
+		routeConf:     copyRouteConf(r.routeConf),
+		namedRoutes:   r.namedRoutes,
+		namedRoutesMu: r.namedRoutesMu,
+	}
 	r.routes = append(r.routes, route)
 	return route
 }

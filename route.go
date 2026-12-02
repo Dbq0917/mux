@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Route stores information to match a request and build URLs.
@@ -29,6 +30,17 @@ type Route struct {
 
 	// "global" reference to all named routes
 	namedRoutes map[string]*Route
+
+	// namedRoutesMu serializes named route registration and reads across all
+	// routes sharing the same router. It is shared so subrouters and the
+	// parent router guard one and the same named route table.
+	namedRoutesMu *sync.RWMutex
+
+	// urlCache holds bounded, reusable results of URL building for this route.
+	// It is lazily initialized and cleared whenever the route definition
+	// changes.
+	urlCache   *urlResultCache
+	urlCacheMu sync.Mutex
 
 	// route specific middleware
 	middlewares []middleware
@@ -216,6 +228,10 @@ func (r *Route) Name(name string) *Route {
 	}
 	if r.err == nil {
 		r.name = name
+		if r.namedRoutesMu != nil {
+			r.namedRoutesMu.Lock()
+			defer r.namedRoutesMu.Unlock()
+		}
 		r.namedRoutes[name] = r
 	}
 	return r
@@ -288,6 +304,7 @@ func (r *Route) addRegexpMatcher(tpl string, typ regexpType) error {
 		}
 	}
 	r.addMatcher(rr)
+	r.invalidateURLCache()
 	return nil
 }
 
@@ -516,6 +533,7 @@ func (r *Route) Schemes(schemes ...string) *Route {
 	if len(schemes) > 0 {
 		r.buildScheme = schemes[0]
 	}
+	r.invalidateURLCache()
 	return r.addMatcher(schemeMatcher(schemes))
 }
 
@@ -537,6 +555,7 @@ func (r *Route) BuildVarsFunc(f BuildVarsFunc) *Route {
 	} else {
 		r.buildVarsFunc = f
 	}
+	r.invalidateURLCache()
 	return r
 }
 
@@ -556,7 +575,11 @@ func (r *Route) BuildVarsFunc(f BuildVarsFunc) *Route {
 // doesn't match.
 func (r *Route) Subrouter() *Router {
 	// initialize a subrouter with a copy of the parent route's configuration
-	router := &Router{routeConf: copyRouteConf(r.routeConf), namedRoutes: r.namedRoutes}
+	router := &Router{
+		routeConf:     copyRouteConf(r.routeConf),
+		namedRoutes:   r.namedRoutes,
+		namedRoutesMu: r.namedRoutesMu,
+	}
 	r.addMatcher(router)
 	return router
 }
@@ -611,35 +634,17 @@ func (r *Route) URL(pairs ...string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	var scheme, host, path string
-	queries := make([]string, 0, len(r.regexp.queries))
-	if r.regexp.host != nil {
-		if host, err = r.regexp.host.url(values); err != nil {
-			return nil, err
-		}
-		scheme = "http"
-		if r.buildScheme != "" {
-			scheme = r.buildScheme
-		}
+	cache := r.getURLCache()
+	cacheKey := r.urlCacheKey(urlBuildFull, values)
+	if entry, ok := cache.get(cacheKey); ok {
+		return entry.url(), nil
 	}
-	if r.regexp.path != nil {
-		if path, err = r.regexp.path.url(values); err != nil {
-			return nil, err
-		}
+	entry, err := r.buildURLEntry(values)
+	if err != nil {
+		return nil, err
 	}
-	for _, q := range r.regexp.queries {
-		var query string
-		if query, err = q.url(values); err != nil {
-			return nil, err
-		}
-		queries = append(queries, query)
-	}
-	return &url.URL{
-		Scheme:   scheme,
-		Host:     host,
-		Path:     path,
-		RawQuery: strings.Join(queries, "&"),
-	}, nil
+	cache.add(cacheKey, entry)
+	return entry.url(), nil
 }
 
 // URLHost builds the host part of the URL for a route. See Route.URL().
@@ -656,18 +661,22 @@ func (r *Route) URLHost(pairs ...string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
+	cache := r.getURLCache()
+	cacheKey := r.urlCacheKey(urlBuildHost, values)
+	if entry, ok := cache.get(cacheKey); ok {
+		return &url.URL{Scheme: entry.scheme, Host: entry.host}, nil
+	}
 	host, err := r.regexp.host.url(values)
 	if err != nil {
 		return nil, err
 	}
-	u := &url.URL{
-		Scheme: "http",
-		Host:   host,
-	}
+	scheme := "http"
 	if r.buildScheme != "" {
-		u.Scheme = r.buildScheme
+		scheme = r.buildScheme
 	}
-	return u, nil
+	entry := urlCacheEntry{scheme: scheme, host: host}
+	cache.add(cacheKey, entry)
+	return &url.URL{Scheme: scheme, Host: host}, nil
 }
 
 // URLPath builds the path part of the URL for a route. See Route.URL().
@@ -684,13 +693,58 @@ func (r *Route) URLPath(pairs ...string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
+	cache := r.getURLCache()
+	cacheKey := r.urlCacheKey(urlBuildPath, values)
+	if entry, ok := cache.get(cacheKey); ok {
+		return &url.URL{Path: entry.path}, nil
+	}
 	path, err := r.regexp.path.url(values)
 	if err != nil {
 		return nil, err
 	}
+	cache.add(cacheKey, urlCacheEntry{path: path})
+	return &url.URL{Path: path}, nil
+}
+
+// buildURLEntry renders the host, path and query parts of the route URL from
+// the prepared variable values. It runs on a cache miss; successful results
+// are cached by the callers.
+func (r *Route) buildURLEntry(values map[string]string) (urlCacheEntry, error) {
+	var entry urlCacheEntry
+	var err error
+	queries := make([]string, 0, len(r.regexp.queries))
+	if r.regexp.host != nil {
+		if entry.host, err = r.regexp.host.url(values); err != nil {
+			return entry, err
+		}
+		entry.scheme = "http"
+		if r.buildScheme != "" {
+			entry.scheme = r.buildScheme
+		}
+	}
+	if r.regexp.path != nil {
+		if entry.path, err = r.regexp.path.url(values); err != nil {
+			return entry, err
+		}
+	}
+	for _, q := range r.regexp.queries {
+		var query string
+		if query, err = q.url(values); err != nil {
+			return entry, err
+		}
+		queries = append(queries, query)
+	}
+	entry.query = strings.Join(queries, "&")
+	return entry, nil
+}
+
+func (e urlCacheEntry) url() *url.URL {
 	return &url.URL{
-		Path: path,
-	}, nil
+		Scheme:   e.scheme,
+		Host:     e.host,
+		Path:     e.path,
+		RawQuery: e.query,
+	}
 }
 
 // GetPathTemplate returns the template used to build the

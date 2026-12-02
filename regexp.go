@@ -66,8 +66,13 @@ func newRouteRegexp(tpl string, typ regexpType, options routeRegexpOptions) (*ro
 	varsN := make([]string, len(idxs)/2)
 	varsR := make([]*regexp.Regexp, len(idxs)/2)
 
-	var pattern, reverse strings.Builder
+	var pattern strings.Builder
 	pattern.WriteByte('^')
+	// Literal segments of the reverse template. A template like
+	// "/a/{x}/b/{y}" is split into literals ["/a/", "/b/", ""] so the URL
+	// can be built by interleaving literals and variable values without
+	// formatting a string with reflection-based Sprintf.
+	literals := make([]string, 0, len(idxs)/2+1)
 
 	var end, colonIdx, groupIdx int
 	var err error
@@ -101,8 +106,8 @@ func newRouteRegexp(tpl string, typ regexpType, options routeRegexpOptions) (*ro
 
 		pattern.WriteString(regexp.QuoteMeta(raw) + "(?P<" + groupName + ">" + patt + ")")
 
-		// Build the reverse template.
-		reverse.WriteString(raw + "%s")
+		// Collect the literal preceding this variable slot.
+		literals = append(literals, raw)
 
 		// Append variable name and compiled pattern.
 		varsN[groupIdx] = name
@@ -146,10 +151,11 @@ func newRouteRegexp(tpl string, typ regexpType, options routeRegexpOptions) (*ro
 			wildcardHostPort = true
 		}
 	}
-	reverse.WriteString(raw)
+	trailing := raw
 	if endSlash {
-		reverse.WriteByte('/')
+		trailing += "/"
 	}
+	literals = append(literals, trailing)
 
 	// Done!
 	return &routeRegexp{
@@ -157,7 +163,7 @@ func newRouteRegexp(tpl string, typ regexpType, options routeRegexpOptions) (*ro
 		regexpType:       typ,
 		options:          options,
 		regexp:           reg,
-		reverse:          reverse.String(),
+		literals:         literals,
 		varsN:            varsN,
 		varsR:            varsR,
 		wildcardHostPort: wildcardHostPort,
@@ -175,8 +181,9 @@ type routeRegexp struct {
 	options routeRegexpOptions
 	// Expanded regexp.
 	regexp *regexp.Regexp
-	// Reverse template.
-	reverse string
+	// Literal segments of the reverse template, interleaved with the
+	// variables in varsN: literals[0], varsN[0], literals[1], varsN[1], ...
+	literals []string
 	// Variable names.
 	varsN []string
 	// Variable regexps (validators).
@@ -210,31 +217,40 @@ func (r *routeRegexp) Match(req *http.Request, match *RouteMatch) bool {
 
 // url builds a URL part using the given values.
 func (r *routeRegexp) url(values map[string]string) (string, error) {
-	urlValues := make([]interface{}, len(r.varsN))
-	for k, v := range r.varsN {
-		value, ok := values[v]
-		if !ok {
-			return "", fmt.Errorf("mux: missing route variable %q", v)
-		}
-		if r.regexpType == regexpTypeQuery {
-			value = url.QueryEscape(value)
-		}
-		urlValues[k] = value
+	var size int
+	for _, literal := range r.literals {
+		size += len(literal)
 	}
-	rv := fmt.Sprintf(r.reverse, urlValues...)
-	if !r.regexp.MatchString(rv) {
-		// The URL is checked against the full regexp, instead of checking
-		// individual variables. This is faster but to provide a good error
-		// message, we check individual regexps if the URL doesn't match.
-		for k, v := range r.varsN {
-			if !r.varsR[k].MatchString(values[v]) {
+	for _, name := range r.varsN {
+		value, ok := values[name]
+		if !ok {
+			return "", fmt.Errorf("mux: missing route variable %q", name)
+		}
+		size += len(value)
+	}
+	var builder strings.Builder
+	builder.Grow(size)
+	for k, v := range r.varsN {
+		value := values[v]
+		if r.regexpType == regexpTypeQuery {
+			// Validate the raw value against its pattern before escaping;
+			// escaping is only applied to the rendered output.
+			if !r.varsR[k].MatchString(value) {
 				return "", fmt.Errorf(
-					"mux: variable %q doesn't match, expected %q", values[v],
+					"mux: variable %q doesn't match, expected %q", value,
 					r.varsR[k].String())
 			}
+			value = url.QueryEscape(value)
+		} else if !r.varsR[k].MatchString(value) {
+			return "", fmt.Errorf(
+				"mux: variable %q doesn't match, expected %q", value,
+				r.varsR[k].String())
 		}
+		builder.WriteString(r.literals[k])
+		builder.WriteString(value)
 	}
-	return rv, nil
+	builder.WriteString(r.literals[len(r.varsN)])
+	return builder.String(), nil
 }
 
 // getURLQuery returns a single query parameter from a request URL.
