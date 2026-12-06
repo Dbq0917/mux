@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sync"
 )
 
 var (
@@ -73,6 +74,13 @@ type Router struct {
 
 	// Slice of middlewares to be called after a match is found
 	middlewares []middleware
+
+	// routeSwitch optionally holds the on/off switch. Offline routes are
+	// skipped during matching as if they were never registered.
+	routeSwitch *RouteSwitch
+
+	// switchMu guards routeSwitch while allowing concurrent request matching.
+	switchMu sync.RWMutex
 
 	// configuration shared with `Route`
 	routeConf
@@ -150,6 +158,12 @@ func copyRouteRegexp(r *routeRegexp) *routeRegexp {
 // field of the match argument.
 func (r *Router) Match(req *http.Request, match *RouteMatch) bool {
 	for _, route := range r.routes {
+		// An offline route behaves as if it was never registered: skip it
+		// entirely (without recording a method mismatch) and continue so a
+		// later route on the same path can still serve the request.
+		if r.routeIsOffline(route) {
+			continue
+		}
 		if route.Match(req, match) {
 			// Build middleware chain if no error was found
 			if match.MatchErr == nil {
