@@ -66,6 +66,19 @@ type Router struct {
 	// Routes by name for URL building.
 	namedRoutes map[string]*Route
 
+	// Matcher signatures of the registered routes. The map is maintained
+	// incrementally by the duplicate-route checks and rebuilt lazily if an
+	// external mutation changed the route slice, so the matching hot path
+	// stays allocation-free.
+	signatureIndex map[routeSignature][]*Route
+	// indexedRoutes are the routes covered by signatureIndex, in registration
+	// order. A length or pointer mismatch against routes detects an external
+	// mutation (for example a legacy Handle call) and triggers a rebuild.
+	indexedRoutes []*Route
+	// signatureVersion is bumped only when the index is rebuilt from
+	// scratch, which makes it useful to assert incremental behavior in tests.
+	signatureVersion int
+
 	// If true, do not clear the request context after handling the request.
 	//
 	// Deprecated: No effect, since the context is stored on the request itself.

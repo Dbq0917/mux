@@ -441,6 +441,52 @@ func main() {
 }
 ```
 
+### Duplicate Route Detection and Replacement
+
+By default the router matches routes in registration order, so registering
+two routes with the exact same set of matchers leaves the second one
+permanently shadowed by the first. To make that situation visible instead of
+silent, the router offers checked registration helpers that return
+`mux.ErrDuplicateRoute` on a conflict:
+
+```go
+r := mux.NewRouter()
+if _, err := r.HandleFuncChecked("/users", UsersHandler); err != nil {
+    // first registration succeeds
+}
+if _, err := r.HandleFuncChecked("/users", OtherHandler); err != nil {
+    // err wraps mux.ErrDuplicateRoute; the second route is not registered
+}
+```
+
+Two routes only conflict when *every* matcher is identical. Routes that share
+a path but differ on a method, query or header are independent and never
+conflict, which is what lets a canary route sit next to the legacy one:
+
+```go
+canary := r.NewRoute().Path("/checkout").
+    Headers("X-Customer-Tier", "canary").Handler(CanaryHandler)
+if _, err := r.RegisterChecked(canary); err != nil {
+    // handled: an identical route already existed
+}
+```
+
+Use `CheckRoute` to inspect a single configured route, `CheckConflicts` to
+audit the whole router, `ReplaceRoute` to swap a route in place so the old
+handler stops being matched (and stops being counted), and `RemoveRoute` to
+unregister one explicitly. `RouteCount` reports how many routes can actually
+match requests:
+
+```go
+if err := r.CheckConflicts(); err != nil {
+    log.Fatal(err)
+}
+if err := r.ReplaceRoute(newVersion); err != nil {
+    // no route with the same matchers existed yet
+}
+log.Printf("%d active routes", r.RouteCount())
+```
+
 ### Graceful Shutdown
 
 Go 1.8 introduced the ability to [gracefully shutdown](https://golang.org/doc/go1.8#http_shutdown) a `*http.Server`. Here's how to do that alongside `mux`:
